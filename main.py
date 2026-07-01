@@ -1,273 +1,266 @@
-from dotenv import load_dotenv
-from datetime import datetime, timezone, timedelta
+# main.py
+# ─────────────────────────────────────────
+# Entry point for the entire RAG system
+# Handles:
+# 1. File ingestion into Pinecone
+# 2. Question answering via orchestrator
+# ─────────────────────────────────────────
+
 import os
 import sys
 import time
 
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_ollama import OllamaLLM
+from dotenv import load_dotenv
 from pinecone import Pinecone, ServerlessSpec
 from langchain_pinecone import PineconeVectorStore
-import cohere
+from agents.rag_agent import get_embeddings
 
-# Import our modularized backend and UI
-from ui.file_picker import pick_file
-from utils.file_loader import read_file
-from utils.chunking import get_text_chunks
-from utils.llm_utils import extract_filters_from_question
-from utils.Cache import init_cache, get_cached_answer, save_to_cache
-
-import tiktoken
-
-
-# loading .env file (must be first)
+# Load .env file first — before anything else
 load_dotenv(verbose=True)
 
-# Reconfigure stdout to handle utf-8 characters properly in Windows terminal
+# Reconfigure stdout for Windows utf-8 support
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8")
 
-if __name__ == "__main__":
+from config.settings import (
+    PINECONE_API_KEY,
+    PINECONE_INDEX,
+    PINECONE_CLOUD,
+    PINECONE_REGION,
+    PINECONE_DIMENSION,
+    EMBEDDING_MODEL,
+)
 
-    init_cache()
+from ui.file_picker import pick_file
+from ingestion.file_loader import read_file
+from ingestion.chunking import get_text_chunks
+from utils.cache import init_cache
+from agents.orchestrator import run_orchestrator, SessionStats
 
-    # ── Session tracking variables ──
-    session_tokens_used = 0  # tokens consumed this session
-    session_tokens_saved = 0  # tokens saved by cache
-    session_questions = 0  # questions answered by LLM
-    session_cache_hits = 0  # questions answered by cache
 
-    # Step 1: Pick files using GUI popup — supports multiple files
-    file_paths = pick_file()
+# ─────────────────────────────────────────
+# STEP 1 — SETUP PINECONE INDEX
+# ─────────────────────────────────────────
 
-    # Process each file and collect all sections together
+
+def setup_pinecone():
+    """
+    Connects to Pinecone and creates the index
+    if it does not exist yet.
+    Returns the index object ready to use.
+    """
+    pc = Pinecone(api_key=PINECONE_API_KEY)
+
+    # Create index only if it does not exist
+    if not pc.has_index(PINECONE_INDEX):
+        print(f"Creating Pinecone index: {PINECONE_INDEX}")
+        pc.create_index(
+            name=PINECONE_INDEX,
+            dimension=PINECONE_DIMENSION,
+            metric="cosine",
+            spec=ServerlessSpec(cloud=PINECONE_CLOUD, region=PINECONE_REGION),
+        )
+
+    return pc.Index(PINECONE_INDEX)
+
+
+# ─────────────────────────────────────────
+# STEP 2 — INGEST FILES INTO PINECONE
+# ─────────────────────────────────────────
+
+
+def ingest_files(file_paths: list, index, embeddings) -> int:
+    """
+    Reads all selected files, chunks them,
+    and uploads to Pinecone.
+    Returns total number of chunks indexed.
+    """
+
     all_sections = []
 
     for file_path in file_paths:
         print(f"\n📄 Reading: {file_path}")
 
-        this_file_type = file_path.split(".")[-1].lower()
+        # Get file extension for metadata
+        file_type = file_path.split(".")[-1].lower()
 
+        # Read file into sections
         sections = read_file(file_path)
 
+        # Tag each section with its file type
         for section in sections:
-            section["metadata"]["file_type"] = this_file_type
+            section["metadata"]["file_type"] = file_type
 
         all_sections.extend(sections)
         print(f"   → {len(sections)} sections extracted")
 
     print(f"\n✅ Total sections from all files: {len(all_sections)}")
 
-    # Step 2: Setup embeddings and LLM
-    embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
+    # Chunk all sections using semantic + recursive chunking
+    chunks = get_text_chunks(all_sections, embeddings)
+    print(f"✅ Total chunks created: {len(chunks)}")
+
+    # Upload chunks to Pinecone
+    vectorstore = PineconeVectorStore(index=index, embedding=embeddings)
+    vectorstore.add_texts(
+        texts=[c["text"] for c in chunks], metadatas=[c["metadata"] for c in chunks]
     )
 
-    chunks = get_text_chunks(all_sections, embeddings)
+    print("✅ Indexing complete.")
+    return len(chunks)
 
-    llm = OllamaLLM(model="gemma3:4b")
 
-    # Load Gemma tokenizer for exact token counting
-    tokenizer = tiktoken.get_encoding("cl100k_base")
+# ─────────────────────────────────────────
+# STEP 3 — HANDLE EXISTING INDEX
+# ─────────────────────────────────────────
 
-    co = cohere.Client(os.getenv("COHERE_API_KEY"))
 
-    # Step 3: Create/connect to Pinecone index
-    index_name = "my-first-rag-1"
-    pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
-    if not pc.has_index(index_name):
-        pc.create_index(
-            name=index_name,
-            dimension=384,  # all-MiniLM-L6-v2 dimensions
-            metric="cosine",
-            spec=ServerlessSpec(cloud="aws", region="us-east-1"),
-        )
+def check_existing_index(index) -> int:
+    """
+    Checks if Pinecone index already has vectors.
+    Asks user whether to clear and re-index or keep existing.
+    Returns current vector count after decision.
+    """
 
-    index = pc.Index(index_name)
-
-    # Step 4: Create vector store and only add text if index is empty
-    vectorstore = PineconeVectorStore(index=index, embedding=embeddings)
-
-    # Check if we already have vectors in the index to avoid duplicates
     stats = index.describe_index_stats()
     vector_count = stats.get("total_vector_count", 0)
 
-    if vector_count > 0:
-        choice = input(
-            f"Index contains {vector_count} vectors. Would you like to clear it and re-index? (y/n): "
-        )
-        if choice.lower() == "y":
-            print("Clearing index...")
-            index.delete(delete_all=True)
-            print("Waiting for index to clear", end="")
-            for attempt in range(20):
-                time.sleep(2)
-                stats = index.describe_index_stats()
-                vector_count = stats.get("total_vector_count", 0)
-                print(".", end="", flush=True)
-                if vector_count == 0:
-                    break
-
-            print(f" done! ({vector_count} vectors remaining)")
-            vector_count = 0
-            time.sleep(10)
-
     if vector_count == 0:
-        print(f"Indexing {len(chunks)} chunks...")
-        vectorstore.add_texts(
-            texts=[c["text"] for c in chunks], metadatas=[c["metadata"] for c in chunks]
-        )
-        print("Indexing complete.")
-    else:
-        print(f"Skipping indexing. Using existing {vector_count} vectors.")
+        return 0
 
-    # Step 5: Create retriever for querying
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
+    print(f"\n⚠️  Index already contains {vector_count:,} vectors.")
+    choice = input("Clear and re-index? (y/n): ")
 
-    # Step 6: Query loop
-    while True:
-        question = input("\nEnter your question (or 'quit' to exit): ")
+    if choice.lower() != "y":
+        print(f"Keeping existing {vector_count:,} vectors.")
+        return vector_count
 
-        if question.lower() in ["exit", "quit", "bye", "goodbye", "q"]:
-            print("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            print("📊 SESSION SUMMARY")
-            print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            print(f"  Total questions asked : {session_questions + session_cache_hits}")
-            print(f"  Answered by LLM       : {session_questions}")
-            print(f"  Answered by cache     : {session_cache_hits}")
-            print(f"  Tokens burnt          : {session_tokens_used:,}")
-            print(f"  Tokens saved by cache : {session_tokens_saved:,}")
-            print(
-                f"  Total tokens          : {session_tokens_used + session_tokens_saved:,}"
-            )
-            print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            print("Goodbye! 👋")
+    # Clear the index
+    print("Clearing index", end="")
+    index.delete(delete_all=True)
+
+    # Wait for Pinecone to finish clearing
+    for _ in range(20):
+        time.sleep(2)
+        stats = index.describe_index_stats()
+        vector_count = stats.get("total_vector_count", 0)
+        print(".", end="", flush=True)
+        if vector_count == 0:
             break
 
-        # ── CHECK CACHE FIRST ──
-        cached = get_cached_answer(question)
+    print(f" done!")
 
-        if cached:
-            answer, retrieval_secs, generation_secs, total_secs, tokens_per_request = (
-                cached
-            )
-            print("\n⚡ Answer from cache (no tokens used!)")
-            print(f"\nAnswer: {answer}")
-            print(f"\n⏱️  Last run took: {total_secs:.2f}s")
-            print(f"📊 Tokens saved: ~{tokens_per_request:,}")
-            session_tokens_saved += tokens_per_request
-            session_cache_hits += 1
-            continue  # ← skip everything, go back to question prompt
+    # Extra wait for Pinecone to fully reset
+    time.sleep(10)
+    return 0
 
-        # ── AUTO-DETECT filters from the question ──
-        detected = extract_filters_from_question(question, llm)
 
-        # ── Build Pinecone filter from detected values ──
-        pinecone_filter = {}
+# ─────────────────────────────────────────
+# STEP 4 — QUESTION ANSWERING LOOP
+# ─────────────────────────────────────────
 
-        if detected.get("source"):
-            pinecone_filter["source"] = {"$eq": detected["source"]}
 
-        if detected.get("slide"):
-            pinecone_filter["slide"] = {"$eq": int(detected["slide"])}
+def run_query_loop():
+    """
+    Main question answering loop.
+    Sends every question to the orchestrator.
+    Orchestrator decides which agent handles it.
+    Tracks session stats across all questions.
+    """
 
-        if detected.get("content_type"):
-            pinecone_filter["content_type"] = {"$eq": detected["content_type"]}
+    # Track session stats
+    stats = SessionStats()
 
-        if detected.get("date_ingested"):
-            pinecone_filter["date_ingested"] = {"$eq": detected["date_ingested"]}
+    print("\n" + "=" * 50)
+    print("🤖 Multi-Agent RAG System Ready!")
+    print("   Type your question below.")
+    print("   Type 'quit' to exit.")
+    print("=" * 50)
 
-        if detected.get("days"):
-            days_ago = int(detected["days"])
-            date_range = [
-                (datetime.now(timezone.utc) - timedelta(days=i)).strftime("%Y-%m-%d")
-                for i in range(days_ago)
-            ]
-            pinecone_filter["date_ingested"] = {"$in": date_range}
+    while True:
+        question = input("\n❓ Your question: ").strip()
 
-        search_filter = pinecone_filter if pinecone_filter else None
+        # Exit commands
+        if question.lower() in ["exit", "quit", "bye", "goodbye", "q"]:
+            stats.print_summary()
+            print("\nGoodbye! 👋")
+            break
 
-        start = time.time()
-
-        # Retrieve the most similar text WITH SCORES
-        retrieved_documents = vectorstore.similarity_search_with_score(
-            question, k=20, filter=search_filter
-        )
-
-        if not retrieved_documents:
-            print("⚠️  No results found with that filter. Try removing the filter.")
+        # Skip empty input
+        if not question:
+            print("⚠️  Please enter a question.")
             continue
 
-        # Re-rank the results using Cohere
-        rerank_results = co.rerank(
-            query=question,
-            documents=[doc.page_content for doc, score in retrieved_documents],
-            top_n=5,
-            model="rerank-english-v3.0",
-        )
+        # Send question to orchestrator
+        # Orchestrator handles:
+        # cache check → routing → agent → save to cache
+        result = run_orchestrator(question)
 
-        # Build reranked list in new order
-        reranked_documents = [
-            retrieved_documents[result.index] for result in rerank_results.results
-        ]
+        # Print the answer
+        print(f"\n{'─'*50}")
+        print(f"🤖 Agent used : {result['agent'].upper()}")
+        print(f"⏱️  Time taken : {result['total_time']:.2f}s")
+        print(f"🔥 Tokens used: {result['tokens_used']:,}")
+        print(f"{'─'*50}")
+        print(f"\n💬 Answer:\n{result['answer']}")
 
-        retrieval_time = time.time()
+        # Show sources if available
+        if result.get("sources"):
+            print(f"\n📚 Sources:")
+            for i, source in enumerate(result["sources"][:3], start=1):
+                # Web sources have URLs
+                if "url" in source:
+                    print(f"  {i}. {source.get('title', 'Unknown')} → {source['url']}")
+                # Document sources have file info
+                else:
+                    page_info = f"page {source['page']}" if source.get("page") else ""
+                    slide_info = (
+                        f"slide {source['slide']}" if source.get("slide") else ""
+                    )
+                    location = page_info or slide_info or ""
+                    print(
+                        f"  {i}. {source.get('source', 'unknown')} {location}".strip()
+                    )
 
-        context = "\n\n".join([doc.page_content for doc, score in reranked_documents])
+        # Update session stats
+        stats.update(result)
 
-        print(f"\n📊 Context stats:")
-        print(f"  Chunks: {len(retrieved_documents)}")
-        print(f"  Characters: {len(context):,}")
-        # print(f"  Estimated tokens: ~{len(context) // 4:,}")
 
-        # Generate response using context with a stricter prompt
-        prompt = f"""You are a helpful assistant. Use ONLY the following pieces of context to answer the question at the end.
+# ─────────────────────────────────────────
+# MAIN ENTRY POINT
+# ─────────────────────────────────────────
 
-        IMPORTANT: Read through ALL the context carefully. The answer might be anywhere in the context, not just at the beginning.
-        If you don't know the answer based on the context, just say that you don't know, don't try to make up an answer.
+if __name__ == "__main__":
 
-        Context:
-        {context}
+    # Initialize cache database
+    init_cache()
 
-        Question: {question}
+    # Load embeddings once at startup
+    # Agents will reuse this instead of reloading
+    embeddings = get_embeddings()
 
-        Think step by step:
-        1. What exactly is the question asking for?
-        2. Search through the context for the specific answer
-        3. Provide only the answer that directly addresses the question
+    # Connect to Pinecone
+    index = setup_pinecone()
 
-        Answer:"""
+    # Check existing vectors — ask to clear or keep
+    vector_count = check_existing_index(index)
 
-        response = llm.invoke(prompt)
-        generation_time = time.time()
-        print(f"\n⏱️ TIMING:")
-        print(f"  Retrieval: {retrieval_time - start:.2f}s")
-        print(f"  Generation: {generation_time - retrieval_time:.2f}s")
-        print(f"  Total: {generation_time - start:.2f}s")
-        print(f"\nAnswer: {response}")
+    if vector_count == 0:
+        # Pick files and index them
+        file_paths = pick_file()
+        ingest_files(file_paths, index, embeddings)
+    else:
+        print(f"\n✅ Using existing {vector_count:,} vectors.")
+        print("   Upload new files? Pick them now or press Cancel to skip.")
 
-        # ── CALCULATE EXACT TOKENS USING GEMMA TOKENIZER ──
-        prompt_tokens = len(tokenizer.encode(prompt))  # exact tokens sent
-        response_tokens = len(tokenizer.encode(response))  # exact tokens received
-        total_tokens = prompt_tokens + response_tokens  # total burnt
+        # Give user option to add more files
+        try:
+            extra_files = pick_file()
+            if extra_files:
+                ingest_files(extra_files, index, embeddings)
+        except SystemExit:
+            # User cancelled file picker — that is fine
+            print("   No new files added.")
 
-        # ── SHOW TOKEN USAGE TO USER ──
-        print(f"\n🔥 TOKENS BURNT THIS REQUEST:")
-        print(f"  Prompt tokens:   {prompt_tokens:,}")
-        print(f"  Response tokens: {response_tokens:,}")
-        print(f"  Total tokens:    {total_tokens:,}")
-
-        # ── SAVE TO CACHE for next time ──
-        save_to_cache(
-            question=question,
-            answer=response,
-            retrieval_secs=retrieval_time - start,
-            generation_secs=generation_time - retrieval_time,
-            total_secs=generation_time - start,
-            tokens_per_request=total_tokens,
-        )
-        print("💾 Answer saved to cache.")
-
-        # ── UPDATE SESSION TOTALS ──
-        session_tokens_used += total_tokens
-        session_questions += 1
+    # Start question answering loop
+    run_query_loop()

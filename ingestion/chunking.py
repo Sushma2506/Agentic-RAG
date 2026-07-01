@@ -1,5 +1,13 @@
+# ingestion/chunking.py
+# ─────────────────────────────────────────
+# Splits document sections into chunks
+# Layer 1 → semantic chunking
+# Layer 2 → recursive splitting for large chunks
+# ─────────────────────────────────────────
+
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_experimental.text_splitter import SemanticChunker
+
 
 def get_text_chunks(sections, embeddings, chunk_size=1000, chunk_overlap=50):
     all_chunks = []
@@ -13,7 +21,19 @@ def get_text_chunks(sections, embeddings, chunk_size=1000, chunk_overlap=50):
 
         if not raw_text.strip():
             continue
-
+        # Skip semantic chunking for very short sections
+        # Not worth the processing time
+        if len(raw_text.strip()) < 200:
+            all_chunks.append(
+                {
+                    "text": raw_text.strip(),
+                    "metadata": {
+                        **base_metadata,
+                        "chunk_index": "0_0",
+                    },
+                }
+            )
+            continue
         # Choose semantic chunker based on THIS section's file type
         if file_type in ("pptx", "pdf", "docx"):
             semantic_splitter = SemanticChunker(
@@ -33,7 +53,7 @@ def get_text_chunks(sections, embeddings, chunk_size=1000, chunk_overlap=50):
                 breakpoint_threshold_type="standard_deviation",
                 breakpoint_threshold_amount=3,
             )
-            
+
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,

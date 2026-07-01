@@ -1,3 +1,10 @@
+# ingestion/file_loader.py
+# ─────────────────────────────────────────
+# Reads files and extracts text + metadata
+# Supports: PDF, DOCX, PPTX, HTML, TXT
+# Each page/slide becomes its own section
+# ─────────────────────────────────────────
+
 import os
 import pdfplumber
 import pandas as pd
@@ -8,88 +15,144 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from datetime import datetime, timezone
 
+
 def ensure_dir(directory):
-    """Create directory if it doesn't exist"""
+    """Creates directory if it does not exist."""
     os.makedirs(directory, exist_ok=True)
 
-def read_file(file_path):
+
+def extract_table_text(table: list) -> str:
+    """
+    Converts a raw pdfplumber table into clean readable text.
+    Each row becomes one line with | between cells.
+    Skips empty rows and cleans None values.
+    """
+    if not table:
+        return ""
+
+    rows_as_text = []
+
+    for row in table:
+        # Replace None with empty string
+        cleaned_row = [str(cell).strip() if cell is not None else "" for cell in row]
+
+        # Join cells with pipe separator
+        row_text = " | ".join(cleaned_row)
+
+        # Skip rows that are completely empty
+        if row_text.replace("|", "").strip():
+            rows_as_text.append(row_text)
+
+    return "\n".join(rows_as_text)
+
+
+def read_file(file_path: str) -> list:
+    """
+    Reads a file and returns a list of sections.
+    Each section is a dict:
+    {"text": "...", "metadata": {...}}
+    """
+
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
 
     file_name = os.path.splitext(os.path.basename(file_path))[0]
     file_type = file_path.split(".")[-1].lower()
 
+    # Folder to save extracted images
     img_dir = f"{file_name}_images"
     ensure_dir(img_dir)
-    # This list will hold one dict per page/slide
-    # Each dict has: {"text": "...", "metadata": {...}}
+
+    # All sections collected here
     sections = []
 
     # ─────────────────────────────────────────
     # PDF
     # ─────────────────────────────────────────
+
     if file_path.lower().endswith(".pdf"):
-        # PDF - PyMuPDF for images + pdfplumber for tables/text
-        page_text = ""
         doc = fitz.open(file_path)
 
+        # First pass — extract text and images per page
         for page_num in range(len(doc)):
             page = doc[page_num]
-            page_text += f"\n--- PAGE {page_num + 1} ---\n"
-            page_text += page.get_text("text") + "\n"
 
-            # Extract images
+            # Extract text
+            page_text = page.get_text("text")
+            if not page_text.strip():
+                # OCR fallback using Groq vision model
+                try:
+                    pix = page.get_pixmap(dpi=150)
+                    image_bytes = pix.tobytes("png")
+                    from utils.llm_utils import call_groq_vision
+                    from config.settings import GROQ_VISION_MODEL, GROQ_API_KEY
+                    ocr_result = call_groq_vision(GROQ_VISION_MODEL, image_bytes)
+                    page_text = ocr_result if ocr_result else ""
+                except Exception as e:
+                    print(f"⚠️ OCR extraction failed for page {page_num+1}: {e}")
+                    page_text = ""
+
+            # Extract images from this page
             image_list = page.get_images(full=True)
             for img_idx, img in enumerate(image_list):
                 xref = img[0]
                 base_image = doc.extract_image(xref)
                 image_bytes = base_image["image"]
                 image_ext = base_image["ext"]
-
                 img_path = os.path.join(
                     img_dir, f"pdf_page{page_num+1}_img{img_idx+1}.{image_ext}"
                 )
                 with open(img_path, "wb") as img_file:
                     img_file.write(image_bytes)
-                page_text += f"[IMAGE SAVED: {img_path}]\n"
-            # Save this page as one section with its metadata
+                    
+                # Run OCR on the embedded image to capture its text/data!
+                from utils.llm_utils import call_groq_vision
+                from config.settings import GROQ_VISION_MODEL
+                img_ocr_text = call_groq_vision(GROQ_VISION_MODEL, image_bytes)
+                
+                if img_ocr_text and img_ocr_text.strip():
+                    page_text += f"\n[TEXT EXTRACTED FROM EMBEDDED IMAGE]:\n{img_ocr_text}\n"
+                else:
+                    page_text += f"\n[IMAGE SAVED: {img_path}]\n"
+
+            # Each page becomes its own section
             sections.append(
                 {
                     "text": page_text,
                     "metadata": {
                         "source": file_name,
                         "file_type": file_type,
-                        "page": page_num + 1,  # human-readable (starts at 1)
+                        "page": page_num + 1,
                         "total_pages": len(doc),
                     },
                 }
             )
+        doc.close()
 
-        # Tables with pdfplumber (secondary pass)
+        # Second pass — extract tables using pdfplumber
         with pdfplumber.open(file_path) as pdf:
             for page_num, page in enumerate(pdf.pages, start=1):
                 tables = page.extract_tables()
-                if tables:
-                    for table_num, table in enumerate(tables, start=1):
-                        if table and len(table) > 1:
-                            try:
-                                df = pd.DataFrame(table[1:], columns=table[0])
-                                table_text = df.to_string()
-                                sections.append(
-                                    {
-                                        "text": table_text,
-                                        "metadata": {
-                                            "source": file_name,
-                                            "file_type": file_type,
-                                            "page": page_num,
-                                            "table_num": table_num,
-                                            "content_type": "table",  # extra tag!
-                                        },
-                                    }
-                                )
-                            except:
-                                pass
-        doc.close()
+                if not tables:
+                    continue
+                for table_num, table in enumerate(tables, start=1):
+                    if not table:
+                        continue
+                    table_text = extract_table_text(table)
+                    if len(table_text.strip()) < 10:
+                        continue
+                    sections.append(
+                        {
+                            "text": table_text,
+                            "metadata": {
+                                "source": file_name,
+                                "file_type": file_type,
+                                "page": page_num,
+                                "table_num": table_num,
+                                "content_type": "table",
+                            },
+                        }
+                    )
 
     # ─────────────────────────────────────────
     # DOCX
@@ -98,7 +161,7 @@ def read_file(file_path):
     elif file_path.lower().endswith(".docx"):
         doc = docx.Document(file_path)
 
-        # All paragraphs together as one section
+        # All paragraphs as one section
         para_text = "\n".join(p.text.strip() for p in doc.paragraphs if p.text.strip())
         sections.append(
             {
@@ -106,17 +169,25 @@ def read_file(file_path):
                 "metadata": {
                     "source": file_name,
                     "file_type": file_type,
-                    "page": 1,  # DOCX has no easy page numbers
+                    "page": 1,
                 },
             }
         )
+
         # Each table as its own section
         for table_idx, table in enumerate(doc.tables, start=1):
             rows = []
             for row in table.rows:
                 cells = [cell.text.strip() for cell in row.cells]
-                rows.append(" | ".join(cells))
+                row_text = " | ".join(cells)
+                if row_text.replace("|", "").strip():
+                    rows.append(row_text)
+
             table_text = "\n".join(rows)
+
+            if len(table_text.strip()) < 10:
+                continue
+
             sections.append(
                 {
                     "text": table_text,
@@ -129,7 +200,7 @@ def read_file(file_path):
                 }
             )
 
-        # EXTRACT IMAGES
+        # Extract images from DOCX
         try:
             for i, image_part in enumerate(doc.part.blip_store.image_parts):
                 img_path = os.path.join(
@@ -151,6 +222,7 @@ def read_file(file_path):
             slide_text = ""
 
             for shape_idx, shape in enumerate(slide.shapes):
+
                 if shape.has_text_frame:
                     for paragraph in shape.text_frame.paragraphs:
                         if paragraph.text.strip():
@@ -160,17 +232,17 @@ def read_file(file_path):
                     table = shape.table
                     for row in table.rows:
                         cells = [cell.text.strip() for cell in row.cells]
-                        slide_text += " | ".join(cells) + "\n"
+                        row_text = " | ".join(cells)
+                        if row_text.replace("|", "").strip():
+                            slide_text += row_text + "\n"
 
                 elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                    # Extract PPTX images
                     image_obj = shape.image
                     image_extension = image_obj.content_type.split("/")[-1]
                     img_path = os.path.join(
                         img_dir,
                         f"ppt_slide{slide_num}_img{shape_idx}.{image_extension}",
                     )
-
                     with open(img_path, "wb") as f:
                         f.write(image_obj.blob)
                     slide_text += f"[IMAGE SAVED: {img_path}]\n"
@@ -178,18 +250,19 @@ def read_file(file_path):
                 elif shape.shape_type == MSO_SHAPE_TYPE.CHART:
                     slide_text += "[CHART DETECTED]\n"
 
-            # Save this slide as one section with its metadata
+            # Each slide becomes its own section
             sections.append(
                 {
                     "text": slide_text.strip(),
                     "metadata": {
                         "source": file_name,
                         "file_type": file_type,
-                        "slide": slide_num,  # which slide
+                        "slide": slide_num,
                         "total_slides": len(prs.slides),
                     },
                 }
             )
+
     # ─────────────────────────────────────────
     # HTML
     # ─────────────────────────────────────────
@@ -198,51 +271,59 @@ def read_file(file_path):
         with open(file_path, "r", encoding="utf-8") as file:
             soup = BeautifulSoup(file.read(), "html.parser")
 
-        # Extract text — preserve table structure
         page_text = ""
 
+        # Extract paragraphs and headings
         for element in soup.find_all(["p", "h1", "h2", "h3", "h4", "li"]):
             text = element.get_text().strip()
             if text:
-                page_text += text + "\n"
+                page_text = page.get_text("text")
+            if not page_text.strip():
+                # OCR fallback using Groq vision model
+                try:
+                    # Render page to image (PNG)
+                    pix = page.get_pixmap(dpi=300)
+                    image_bytes = pix.tobytes("png")
+                    from utils.llm_utils import call_groq_vision
+                    from config.settings import GROQ_VISION_MODEL, GROQ_API_KEY
+                    ocr_result = call_groq_vision(GROQ_VISION_MODEL, image_bytes)
+                    page_text = ocr_result if ocr_result else ""
+                except Exception as e:
+                    print(f"⚠️ OCR extraction failed for page {page_num+1}: {e}")
+                    page_text = ""
+            page_text += "\n"
 
-        # ── Extract tables with structure preserved ──
+        # Extract tables with structure preserved
         for table in soup.find_all("table"):
             rows = table.find_all("tr")
             for row in rows:
                 cells = [cell.get_text().strip() for cell in row.find_all(["td", "th"])]
-                if any(cells):  # skip empty rows
+                if any(cells):
                     page_text += " | ".join(cells) + "\n"
             page_text += "\n"
 
-        # Extract images from HTML
+        # Extract images
         for img_num, img in enumerate(soup.find_all("img"), start=1):
             src = img.get("src", "")
             alt = img.get("alt", f"image {img_num}")
 
             if src.startswith("http"):
-                # Image is on the internet → try to download it
                 try:
                     import requests
 
                     response = requests.get(src, timeout=5)
-                    # Get extension from content-type header
                     img_extension = response.headers.get(
                         "content-type", "image/jpg"
                     ).split("/")[-1]
                     img_path = os.path.join(
                         img_dir, f"html_img_{img_num}.{img_extension}"
                     )
-
                     with open(img_path, "wb") as f:
                         f.write(response.content)
                     page_text += f"[IMAGE SAVED: {img_path}]\n"
-
-                except Exception as e:
-                    # If download fails → just note it
+                except Exception:
                     page_text += f"[IMAGE: {alt} | {src} (failed to download)]\n"
             else:
-                # Image is a local file → just note its path
                 page_text += f"[IMAGE: {alt} | {src}]\n"
 
         sections.append(
@@ -255,6 +336,10 @@ def read_file(file_path):
                 },
             }
         )
+
+    # ─────────────────────────────────────────
+    # TXT and other plain text files
+    # ─────────────────────────────────────────
 
     else:
         try:
@@ -273,14 +358,20 @@ def read_file(file_path):
             sections.append(
                 {
                     "text": f"[ERROR reading file: {e}]",
-                    "metadata": {"source": file_name, "file_type": file_type},
+                    "metadata": {
+                        "source": file_name,
+                        "file_type": file_type,
+                    },
                 }
             )
 
-    # ── Add date_ingested to ALL sections at once ──
-    ingestion_date = datetime.now(timezone.utc).strftime(
-        "%Y-%m-%d"
-    )  # e.g. "2026-04-14"
+    # ─────────────────────────────────────────
+    # Add date_ingested to ALL sections
+    # ─────────────────────────────────────────
+
+    # Stamp every section with today's date
+    # Used for date-based filtering later
+    ingestion_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for section in sections:
         section["metadata"]["date_ingested"] = ingestion_date
